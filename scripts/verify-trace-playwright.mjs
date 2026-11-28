@@ -10,7 +10,7 @@ const DEFAULT_TRACE_DIR = path.join(process.cwd(), 'output', 'playwright');
 
 function printUsage() {
   console.log(`Usage:
-  node scripts/verify-trace-playwright.mjs [trace-file] [--event <substring>] [--trace <trace-file>] [--min-dur-ms <ms>] [--max-dur-ms <ms>] [--arg <key=value>] [--headed] [--keep-open]
+  node scripts/verify-trace-playwright.mjs [trace-file] [--event <substring>] [--trace <trace-file>] [--min-dur-ms <ms>] [--max-dur-ms <ms>] [--arg <key=value>] [--category <name>] [--counter <name-substring=value>] [--headed] [--keep-open]
 
 Examples:
   node scripts/verify-trace-playwright.mjs
@@ -23,6 +23,10 @@ Examples:
 Options:
   --arg <key=value>  Require each matched slice to carry a debug annotation
                      with this key and display value (repeatable).
+  --category <name>  Require matched slices to carry this exact slice category.
+  --counter <name-substring=value>
+                     Require a counter track matching the name substring to
+                     hold a sample equal to value (repeatable).
 `);
 }
 
@@ -51,6 +55,8 @@ function parseArgs(argv) {
     tracePath: null,
     eventSubstrings: [],
     argFilters: [],
+    counterFilters: [],
+    category: null,
     minDurMs: null,
     maxDurMs: null,
     headed: false,
@@ -106,6 +112,44 @@ function parseArgs(argv) {
         key: value.slice(0, separatorIndex),
         value: value.slice(separatorIndex + 1),
       });
+      i += 1;
+      continue;
+    }
+
+    if (arg === '--counter') {
+      const value = argv[i + 1];
+      if (!value) {
+        throw new Error('Missing value for --counter.');
+      }
+
+      const separatorIndex = value.indexOf('=');
+      if (separatorIndex <= 0) {
+        throw new Error(
+          `Invalid --counter value: "${value}". Expected <name-substring>=<value>.`
+        );
+      }
+
+      const expected = Number(value.slice(separatorIndex + 1));
+      if (!Number.isFinite(expected)) {
+        throw new Error(
+          `Invalid --counter value: "${value}". Expected numeric value.`
+        );
+      }
+
+      options.counterFilters.push({
+        name: value.slice(0, separatorIndex),
+        value: expected,
+      });
+      i += 1;
+      continue;
+    }
+
+    if (arg === '--category') {
+      const value = argv[i + 1];
+      if (!value) {
+        throw new Error('Missing value for --category.');
+      }
+      options.category = value;
       i += 1;
       continue;
     }
@@ -177,7 +221,11 @@ function parseArgs(argv) {
   }
 
   if (options.eventSubstrings.length === 0) {
-    options.eventSubstrings = DEFAULT_EVENT_SUBSTRINGS;
+    // Counter-only verification is allowed; skip the default section check
+    // when the caller asked only for counters.
+    if (options.counterFilters.length === 0) {
+      options.eventSubstrings = DEFAULT_EVENT_SUBSTRINGS;
+    }
   }
 
   if (
@@ -215,7 +263,13 @@ async function openTraceInPerfetto(page, tracePath) {
 
   const [fileChooser] = await Promise.all([
     page.waitForEvent('filechooser'),
-    page.getByRole('link', { name: /open trace file/i }).click(),
+    // The Perfetto UI has rendered this as both a link and a button across
+    // versions; match either role.
+    page
+      .getByRole('button', { name: /open trace file/i })
+      .or(page.getByRole('link', { name: /open trace file/i }))
+      .first()
+      .click(),
   ]);
 
   await fileChooser.setFiles(tracePath);
@@ -338,10 +392,45 @@ async function verifyTraceSections(page, options) {
       verifiedArgs.push(argFilter);
     }
 
+    if (options.category !== null) {
+      const categorySql = `
+        SELECT COUNT(*) AS matching_category
+        FROM slice
+        WHERE name LIKE ${sqlStringLiteral(`%${eventSubstring}%`)}
+          AND category = ${sqlStringLiteral(options.category)};
+      `;
+
+      const matchingCategory = await runNumericQuery(page, categorySql);
+      if (matchingCategory < 1) {
+        throw new Error(
+          `No slice matching "${eventSubstring}" has category "${options.category}".`
+        );
+      }
+    }
+
     results.push({ eventSubstring, matchingSections, maxDurationMs, verifiedArgs });
   }
 
-  return results;
+  const verifiedCounters = [];
+  for (const counterFilter of options.counterFilters) {
+    const counterSql = `
+      SELECT COUNT(*) AS matching_counters
+      FROM counter c
+      JOIN counter_track t ON c.track_id = t.id
+      WHERE t.name LIKE ${sqlStringLiteral(`%${counterFilter.name}%`)}
+        AND ABS(c.value - ${counterFilter.value}) < 0.000001;
+    `;
+
+    const matchingCounters = await runNumericQuery(page, counterSql);
+    if (matchingCounters < 1) {
+      throw new Error(
+        `No counter sample ~${counterFilter.value} on a counter track matching "${counterFilter.name}".`
+      );
+    }
+    verifiedCounters.push(counterFilter);
+  }
+
+  return { results, verifiedCounters };
 }
 
 async function keepBrowserOpenUntilExit(browser) {
@@ -390,7 +479,15 @@ async function main() {
   }
 
   console.log(`Trace file: ${options.tracePath}`);
-  console.log(`Expected section substrings: ${options.eventSubstrings.join(', ')}`);
+  console.log(`Expected section substrings: ${options.eventSubstrings.join(', ') || '(none — counter-only verification)'}`);
+  if (options.category !== null) {
+    console.log(`Required category: ${options.category}`);
+  }
+  if (options.counterFilters.length > 0) {
+    console.log(
+      `Required counters: ${options.counterFilters.map((f) => `${f.name}=${f.value}`).join(', ')}`
+    );
+  }
   if (options.argFilters.length > 0) {
     console.log(
       `Required args: ${options.argFilters.map((f) => `${f.key}=${f.value}`).join(', ')}`
@@ -414,7 +511,7 @@ async function main() {
     page.setDefaultTimeout(30_000);
 
     await openTraceInPerfetto(page, options.tracePath);
-    const results = await verifyTraceSections(page, options);
+    const { results, verifiedCounters } = await verifyTraceSections(page, options);
 
     for (const result of results) {
       const durationText =
@@ -427,6 +524,12 @@ async function main() {
           : `; verified args ${result.verifiedArgs.map((f) => `${f.key}=${f.value}`).join(', ')}`;
       console.log(
         `Verified section "${result.eventSubstring}" with ${result.matchingSections} matching completed slice(s)${durationText}${argsText}.`
+      );
+    }
+
+    for (const counterFilter of verifiedCounters) {
+      console.log(
+        `Verified counter "${counterFilter.name}" = ${counterFilter.value}.`
       );
     }
 
