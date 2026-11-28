@@ -33,6 +33,34 @@ target 'PerfettoExample' do
       # :ccache_enabled => true
     )
 
+    # fmt 11.x compile-time format-string checks (consteval) fail to build on
+    # newer Apple clang (Xcode 26.x); fall back to runtime format-string
+    # checks. The -D flag alone is not enough because fmt's base.h redefines
+    # FMT_USE_CONSTEVAL unconditionally, so the detection chain is patched to
+    # respect a pre-defined value. See https://github.com/fmtlib/fmt/issues/4180
+    installer.pods_project.targets.each do |target|
+      target.build_configurations.each do |build_configuration|
+        cpp_flags = build_configuration.build_settings['OTHER_CPLUSPLUSFLAGS'] || '$(inherited)'
+        unless cpp_flags.include?('FMT_USE_CONSTEVAL')
+          build_configuration.build_settings['OTHER_CPLUSPLUSFLAGS'] = "#{cpp_flags} -DFMT_USE_CONSTEVAL=0"
+        end
+      end
+    end
+
+    fmt_base_header = File.join(installer.sandbox.root, 'fmt', 'include', 'fmt', 'base.h')
+    if File.exist?(fmt_base_header)
+      FileUtils.chmod('u+w', fmt_base_header)
+      header = File.read(fmt_base_header)
+      chain_start = "#if !defined(__cpp_lib_is_constant_evaluated)"
+      chain_end = "#elif FMT_GCC_VERSION >= 1002 || FMT_CLANG_VERSION >= 1101\n#  define FMT_USE_CONSTEVAL 1\n#else\n#  define FMT_USE_CONSTEVAL 0\n#endif"
+      if header.include?(chain_start) && header.include?(chain_end) && !header.include?('#ifndef FMT_USE_CONSTEVAL')
+        header = header.sub(chain_start, "#ifndef FMT_USE_CONSTEVAL\n#{chain_start}")
+        header = header.sub(chain_end, "#{chain_end}\n#endif  // FMT_USE_CONSTEVAL")
+        File.write(fmt_base_header, header)
+        Pod::UI.puts "Patched fmt base.h to respect pre-defined FMT_USE_CONSTEVAL".green
+      end
+    end
+
     installer.pods_project.targets.each do |target|
       next unless target.name == 'react-native-webview'
 
