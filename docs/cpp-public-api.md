@@ -99,6 +99,20 @@ Instrumentation uses two representations depending on the backend:
 - Empty category falls back to `react-native`.
 - Empty name falls back to `unnamed_event`.
 
+### Implementation notes
+
+- Annotation keys use `perfetto::DynamicString` rather than `const char*`:
+  the `const char*` overload interns keys by pointer identity and assumes
+  static lifetime, while our keys live in transient `std::string` storage —
+  reused addresses corrupted key/value pairing.
+- `enabled_categories("*")` is a deliberate trade-off: arbitrary user
+  categories are captured with no per-category filtering at record time, at
+  the cost of also capturing any other track-event categories in the process.
+- Sections are per-thread LIFO; the `END` slice is emitted under its matching
+  `BEGIN`'s category via a `thread_local` category stack.
+- The `parse_error` annotation value is truncated to the first 128 chars of
+  the malformed input.
+
 ## Module 2: Section Instrumentation
 
 ### `void BeginSection(const std::string& category, const std::string& name, const std::string& args_json)`
@@ -193,14 +207,32 @@ void run_trace() {
     return;
   }
 
-  Tracer::Get().BeginSection("app.native", "warm_start", "{}");
+  // Sections nest on the thread track; args are typed debug annotations.
+  Tracer::Get().BeginSection("app.native", "warm_start",
+                             "{\"source\":\"main\",\"attempt\":1}");
   // ... work ...
+  Tracer::Get().InstantEvent("app.native", "cache_ready",
+                             "{\"hit\":true}");
+  Tracer::Get().SetCounter("app.native", "open_connections", 4.0, "{}");
   Tracer::Get().EndSection();
 
   std::string output_path;
   Tracer::Get().StopRecording(&output_path, &error);
 }
 ```
+
+Resulting trace contents (SDK path):
+
+- Slice `app.native:warm_start` with `category = 'app.native'` and debug
+  annotations `debug.source = "main"` (string) and `debug.attempt = 1`
+  (int64).
+- Instant slice `app.native:cache_ready` with `debug.hit = true` (bool).
+- Counter sample `4.0` on the counter track `app.native:open_connections`.
+
+`args_json` must be a flat JSON object with `string | number | boolean | null`
+values — nested objects/arrays are not supported. Numbers are emitted as
+`int64_t` when integral, otherwise `double`. Malformed input produces a single
+`parse_error` annotation instead of the args.
 
 ## Relationship to the Direct Native API Plan
 

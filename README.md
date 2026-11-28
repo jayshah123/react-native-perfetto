@@ -439,11 +439,87 @@ Run the iOS simulator variant:
 yarn maestro:test:capture-and-verify-busy-loop-1s:ios
 ```
 
-## Viewing traces
+## Viewing and querying traces
 
 Open traces in Perfetto UI:
 
 - <https://ui.perfetto.dev>
+
+The UI's **Query (SQL)** page lets you run Perfetto SQL directly on a loaded
+trace. You can also query a trace file from the CLI with `trace_processor`
+(install once with `yarn trace-processor:fetch`):
+
+```sh
+.tools/trace_processor <trace-file>
+```
+
+### Trace shape with the bundled SDK
+
+When the Perfetto SDK is bundled, slices and counters carry structured data
+(see "Trace Payload Semantics" in `docs/cpp-public-api.md` for full details):
+
+- Slice name is `<category>:<name>` and `slice.category` is your category.
+- `args` are emitted as typed debug annotations — keys appear in the `args`
+  table as `debug.<key>`.
+- Nested sections have real `depth` values.
+- Counters live on a `counter_track` named `<category>:<name>`.
+
+Example queries against an example-app trace (category
+`react-native.example`):
+
+Slices by category:
+
+```sql
+SELECT name, category, depth, dur / 1e6 AS dur_ms
+FROM slice
+WHERE category = 'react-native.example'
+ORDER BY ts;
+```
+
+All args on a slice:
+
+```sql
+SELECT s.name, a.key, a.display_value
+FROM slice s JOIN args a USING (arg_set_id)
+WHERE s.name = 'react-native.example:busy-loop-1s';
+```
+
+Extract a single arg value:
+
+```sql
+SELECT name,
+       extract_arg(arg_set_id, 'debug.source') AS source,
+       dur / 1e6 AS dur_ms
+FROM slice
+WHERE name LIKE 'react-native.example:%';
+```
+
+Counter samples:
+
+```sql
+SELECT t.name, c.ts, c.value
+FROM counter c JOIN counter_track t ON c.track_id = t.id
+WHERE t.name LIKE 'react-native.example:%'
+ORDER BY c.ts;
+```
+
+### Behavior change: structured trace payloads
+
+On SDK builds the trace payload format changed:
+
+- Slice names no longer embed `|args=<json>` — queries or dashboards that
+  matched on that suffix must use the `args` table / `extract_arg` instead.
+- `slice.category` is now the caller's category; previously every event was
+  emitted under the fixed `react-native.native` category.
+- Sections now nest on the thread track (real `depth`); previously each
+  section was emitted on its own track.
+- Counters are now one stable `counter_track` per `<category>:<name>` with
+  double values; previously args were part of the track/slice name and values
+  were rounded to `int64`.
+- Counter args are not emitted as annotations on the SDK path
+  (`TRACE_COUNTER` has no annotation slot).
+- ATrace / `os_signpost` fallback output is unchanged (still the flattened
+  `<category>:<name>|args=<json>` string).
 
 ## Development
 

@@ -166,6 +166,72 @@ Related exports:
 - Emits counter if session is active and `value` is finite.
 - Name fallback: `counter`.
 
+## Usage Examples
+
+Instrument a user flow with sections, events, counters, and args:
+
+```ts
+import {
+  startRecording,
+  withSection,
+} from 'react-native-perfetto';
+
+const session = await startRecording();
+
+await withSection(
+  session,
+  'checkout',
+  async () => {
+    await loadCart();
+
+    session.event('cart-loaded', {
+      category: 'shop.checkout',
+      args: { item_count: 3, cached: true },
+    });
+
+    session.counter('cart.total', 129.99, {
+      category: 'shop.checkout',
+    });
+  },
+  {
+    category: 'shop.checkout',
+    args: { source: 'checkout-screen' },
+  }
+);
+
+const { traceFilePath } = await session.stop();
+```
+
+With the Perfetto SDK bundled, the trace contains:
+
+- Slice `shop.checkout:checkout` with `category = 'shop.checkout'` and
+  debug annotations `debug.source = 'checkout-screen'`.
+- Instant slice `shop.checkout:cart-loaded` with `debug.item_count = 3`
+  (int64) and `debug.cached = true` (bool).
+- Counter sample `129.99` on the counter track `shop.checkout:cart.total`.
+
+Query example (Perfetto SQL):
+
+```sql
+SELECT s.name, a.key, a.display_value
+FROM slice s JOIN args a USING (arg_set_id)
+WHERE s.category = 'shop.checkout';
+```
+
+Manual lifecycle without helpers (strict LIFO):
+
+```ts
+import { beginSection, endSection } from 'react-native-perfetto';
+
+const s1 = beginSection('render-pass', {
+  category: 'ui',
+  args: { frame: 12 },
+});
+const s2 = beginSection('layout', { category: 'ui' });
+endSection(s2); // innermost first
+endSection(s1);
+```
+
 ## Error Codes
 
 Main exported semantic error codes:

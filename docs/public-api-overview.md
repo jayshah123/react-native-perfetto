@@ -54,6 +54,15 @@ Constraints:
   - recording start/stop fail with explicit errors,
   - instrumentation still uses platform fallbacks where available.
 
+## Trace Output
+
+On SDK builds, emitted slices/counters carry structured payloads — slice names
+are `<category>:<name>`, `args` become typed debug annotations queryable as
+`debug.<key>` in the `args` table, and counters get a stable
+`counter_track` per `<category>:<name>`. See "Trace Payload Semantics" in
+`docs/cpp-public-api.md` for the exact emission rules and "Viewing and
+querying traces" in `README.md` for Perfetto SQL examples.
+
 See:
 - `docs/ts-api.md`
 - `docs/android-api.md`

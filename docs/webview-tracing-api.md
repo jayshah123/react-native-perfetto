@@ -278,6 +278,10 @@ Bootstrap timing detail:
 - `dispose()` ends any still-open mapped sections in the bridge.
 - WebView section end order is strict LIFO; out-of-order end operations are dropped.
 - Duplicate WebView begin operations that reuse an open section id are dropped.
+- WebView `category`/`args` flow through the same `TraceSession` calls as the
+  TS API, so on SDK builds `args` become typed debug annotations (queryable as
+  `debug.<key>`) with the same `<category>:<name>` naming rules — see
+  "Trace Payload Semantics" in `docs/cpp-public-api.md`.
 
 ## Performance Notes
 
